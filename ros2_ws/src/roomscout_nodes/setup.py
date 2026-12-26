@@ -19,6 +19,9 @@ setup(
     entry_points={
         'console_scripts': [
             'safety_node = roomscout_nodes.safety_node:main',
+            'clearance_logger = roomscout_nodes.clearance_logger:main',
+            'explorer_node = roomscout_nodes.explorer_node:main',
+            'mission_node = roomscout_nodes.mission_node:main',
         ],
     },
 )

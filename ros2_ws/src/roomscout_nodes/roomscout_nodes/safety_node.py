@@ -18,14 +18,14 @@ class SafetyNode(Node):
         self.robot_radius = 0.125
 
         # Chassis-edge clearance limits (hard rules: 0.10 m wall, 0.30 m foreign object)
-        self.wall_stop_clear = 0.135
+        self.wall_stop_clear = 0.125
         self.wall_slow_clear = 0.280
-        self.obj_stop_clear = 0.335
+        self.obj_stop_clear = 0.325
         self.obj_slow_clear = 0.480
 
         # LiDAR clustering & virtual inflation for Nav2 costmaps
         self.jump_dist = 0.12
-        self.wall_min_chord = 0.50
+        self.wall_min_chord = 0.40
         self.wall_min_points = 5
         self.small_obj_extra_radius = 0.20
 
@@ -224,6 +224,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        node.cmd_pub.publish(Twist())
-        node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            node.cmd_pub.publish(Twist())  # omit this line in clearance_logger.py
+            node.destroy_node()
+            rclpy.shutdown()
