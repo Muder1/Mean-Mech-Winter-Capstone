@@ -1,0 +1,146 @@
+import os
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import AppendEnvironmentVariable, IncludeLaunchDescription, TimerAction
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import Command
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def generate_launch_description():
+    desc_pkg = get_package_share_directory('roomscout_description')
+    worlds_pkg = get_package_share_directory('roomscout_worlds')
+    nav_pkg = get_package_share_directory('roomscout_nav')
+    bringup_pkg = get_package_share_directory('roomscout_bringup')
+    gz_pkg = get_package_share_directory('ros_gz_sim')
+    slam_pkg = get_package_share_directory('slam_toolbox')
+
+    urdf_path = os.path.join(desc_pkg, 'urdf', 'roomscout_burger.urdf.xacro')
+    world_path = os.path.join(worlds_pkg, 'worlds', 'test_room.sdf')
+    bridge_cfg = os.path.join(bringup_pkg, 'config', 'bridge.yaml')
+    rviz_cfg = os.path.join(bringup_pkg, 'rviz', 'roomscout.rviz')
+    slam_cfg = os.path.join(nav_pkg, 'config', 'slam_params.yaml')
+    nav2_cfg = os.path.join(nav_pkg, 'config', 'nav2_params.yaml')
+
+    robot_description = ParameterValue(Command(['xacro ', urdf_path]), value_type=str)
+
+    nav2_nodes = [
+        Node(
+            package='nav2_controller',
+            executable='controller_server',
+            name='controller_server',
+            output='screen',
+            parameters=[nav2_cfg],
+            remappings=[('cmd_vel', '/cmd_vel_raw')],
+        ),
+        Node(
+            package='nav2_planner',
+            executable='planner_server',
+            name='planner_server',
+            output='screen',
+            parameters=[nav2_cfg],
+        ),
+        Node(
+            package='nav2_behaviors',
+            executable='behavior_server',
+            name='behavior_server',
+            output='screen',
+            parameters=[nav2_cfg],
+            remappings=[('cmd_vel', '/cmd_vel_raw')],
+        ),
+        Node(
+            package='nav2_bt_navigator',
+            executable='bt_navigator',
+            name='bt_navigator',
+            output='screen',
+            parameters=[nav2_cfg],
+        ),
+        Node(
+            package='nav2_lifecycle_manager',
+            executable='lifecycle_manager',
+            name='lifecycle_manager_navigation',
+            output='screen',
+            parameters=[{
+                'use_sim_time': True,
+                'autostart': True,
+                'node_names': [
+                    'controller_server',
+                    'planner_server',
+                    'behavior_server',
+                    'bt_navigator',
+                ],
+            }],
+        ),
+    ]
+
+    return LaunchDescription([
+        AppendEnvironmentVariable(
+            name='GZ_SIM_RESOURCE_PATH',
+            value='/opt/ros/jazzy/share',
+        ),
+
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(gz_pkg, 'launch', 'gz_sim.launch.py')
+            ),
+            launch_arguments={'gz_args': f'-r {world_path}'}.items(),
+        ),
+
+        Node(
+            package='robot_state_publisher',
+            executable='robot_state_publisher',
+            parameters=[{
+                'robot_description': robot_description,
+                'use_sim_time': True,
+            }],
+            output='screen',
+        ),
+
+        Node(
+            package='ros_gz_sim',
+            executable='create',
+            arguments=[
+                '-name', 'roomscout_burger',
+                '-topic', 'robot_description',
+                '-x', '0.0', '-y', '0.0', '-z', '0.02',
+            ],
+            output='screen',
+        ),
+
+        Node(
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            parameters=[{'config_file': bridge_cfg}],
+            output='screen',
+        ),
+
+        Node(
+            package='roomscout_nodes',
+            executable='safety_node',
+            name='safety_node',
+            parameters=[{'use_sim_time': True}],
+            output='screen',
+        ),
+
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(
+                os.path.join(slam_pkg, 'launch', 'online_async_launch.py')
+            ),
+            launch_arguments={
+                'slam_params_file': slam_cfg,
+                'use_sim_time': 'true',
+            }.items(),
+        ),
+
+        # Wait 4 s so /clock, /scan_safety, and map->odom TF are live
+        TimerAction(period=4.0, actions=nav2_nodes),
+
+        Node(
+            package='rviz2',
+            executable='rviz2',
+            arguments=['-d', rviz_cfg],
+            parameters=[{'use_sim_time': True}],
+            output='screen',
+        ),
+    ])

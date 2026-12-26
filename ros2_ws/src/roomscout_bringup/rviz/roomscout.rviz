@@ -10,6 +10,25 @@ Visualization Manager:
       Enabled: true
       Name: Grid
       Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/Map
+      Alpha: 0.85
+      Color Scheme: map
+      Draw Behind: true
+      Enabled: true
+      Name: SLAM Map
+      Topic:
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Value: /map
+    - Class: rviz_default_plugins/Map
+      Alpha: 0.35
+      Color Scheme: costmap
+      Enabled: true
+      Name: Local Costmap
+      Topic:
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+        Value: /local_costmap/costmap
     - Class: rviz_default_plugins/RobotModel
       Description Source: Topic
       Description Topic:
@@ -30,14 +49,30 @@ Visualization Manager:
       Topic:
         Reliability Policy: Best Effort
         Value: /scan
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Safety Zone (30cm / 10cm)
+      Topic:
+        Value: /safety_zone_marker
+    - Class: rviz_default_plugins/Path
+      Color: 0; 220; 120
+      Enabled: true
+      Name: Nav2 Path
+      Topic:
+        Value: /plan
+    - Class: rviz_default_plugins/Marker
+      Enabled: true
+      Name: Exploration Goal
+      Topic:
+        Value: /exploration_goal_marker
   Global Options:
     Background Color: 48; 48; 48
-    Fixed Frame: odom
+    Fixed Frame: map
   Tools:
     - Class: rviz_default_plugins/MoveCamera
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 5.0
-      Pitch: 1.0
-      Yaw: 0.785
+      Distance: 6.5
+      Pitch: 1.25
+      Yaw: 1.57
