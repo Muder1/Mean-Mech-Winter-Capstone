@@ -5,6 +5,7 @@ ros2_ws/logs/
 ros2_ws/maps/
 ros2_ws/frames_*.pdf
 ros2_ws/frames_*.gv
+output/
 .vscode/
 **/__pycache__/
 *.pyc

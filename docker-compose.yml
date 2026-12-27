@@ -2,7 +2,7 @@ services:
   roomscout:
     build: .
     image: roomscout:jazzy
-    container_name: roomscout_dev
+    container_name: roomscout_run
     network_mode: host
     ipc: host
     stdin_open: true
@@ -12,20 +12,13 @@ services:
     environment:
       - DISPLAY=${DISPLAY}
       - QT_X11_NO_MITSHM=1
+      - XDG_RUNTIME_DIR=/tmp/runtime-root
       - GZ_VERSION=harmonic
-      # Uncomment the two lines below ONLY if you have an NVIDIA GPU:
-      # - NVIDIA_VISIBLE_DEVICES=all
-      # - NVIDIA_DRIVER_CAPABILITIES=all
+      - WORLD=${WORLD:-living_room}
+      - SEED=${SEED:-42}
     volumes:
       - /tmp/.X11-unix:/tmp/.X11-unix:rw
-      - ./ros2_ws:/ros2_ws:Z
+      - ./output/maps:/ros2_ws/maps:Z
+      - ./output/logs:/ros2_ws/logs:Z
     devices:
       - /dev/dri:/dev/dri
-    # Uncomment the deploy block below ONLY if you have an NVIDIA GPU:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: 1
-    #           capabilities: [gpu]

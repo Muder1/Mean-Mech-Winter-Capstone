@@ -1,0 +1,9 @@
+.git/
+docs/
+output/
+ros2_ws/build/
+ros2_ws/install/
+ros2_ws/log/
+ros2_ws/logs/
+ros2_ws/maps/
+.vscode/
