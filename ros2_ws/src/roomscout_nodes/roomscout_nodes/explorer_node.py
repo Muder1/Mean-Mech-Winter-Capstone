@@ -10,6 +10,7 @@ from action_msgs.msg import GoalStatus
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import OccupancyGrid
 from nav2_msgs.action import NavigateToPose
+from nav2_msgs.srv import ClearEntireCostmap
 from std_msgs.msg import Bool, String
 from visualization_msgs.msg import Marker
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -22,30 +23,43 @@ class ExplorerNode(Node):
         super().__init__('explorer_node')
 
         self.min_frontier_cells = 4
-        self.blacklist_radius = 0.45
+        self.blacklist_radius = 0.40
+        self.visited_radius = 0.35
+        self.min_goal_dist = 0.32
         self.goal_timeout_sec = 25.0
         # Nav2 OccupancyGrid scale: 0=free, 1..98=inflated, 99=inscribed, 100=lethal, -1=unknown
-        self.max_cost_for_goal = 75
+        self.preferred_goal_cost = 75
+        self.fallback_goal_cost = 94
         self.traversable_limit = 99
-        self.no_frontier_cycles_for_idle = 3
+        self.no_frontier_cycles_for_idle = 4
+        self.max_recovery_attempts = 2
 
         self.map_msg = None
         self.costmap_msg = None
         self.exploration_done = False
 
+        self.goal_seq = 0
         self.active_goal_handle = None
         self.active_goal_xy = None
+        self.goal_start_xy = None
         self.goal_sent_time = None
         self.goal_pending = False
 
         self.blacklist = []
-        self.blacklist_cleared_once = False
+        self.visited = []
+        self.recovery_attempts = 0
         self.goals_completed = 0
         self.no_frontier_streak = 0
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.nav_client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
+        self.clear_global_client = self.create_client(
+            ClearEntireCostmap, '/global_costmap/clear_entirely_global_costmap'
+        )
+        self.clear_local_client = self.create_client(
+            ClearEntireCostmap, '/local_costmap/clear_entirely_local_costmap'
+        )
 
         self.create_subscription(OccupancyGrid, '/map', self._map_cb, 5)
         self.create_subscription(OccupancyGrid, '/global_costmap/costmap', self._costmap_cb, 5)
@@ -67,11 +81,13 @@ class ExplorerNode(Node):
     def _done_cb(self, msg: Bool):
         if msg.data and not self.exploration_done:
             self.exploration_done = True
+            self.goal_seq += 1
             self.get_logger().info('Exploration complete signal received — stopping ExplorerNode.')
             if self.active_goal_handle is not None:
                 self.active_goal_handle.cancel_goal_async()
                 self.active_goal_handle = None
             self.active_goal_xy = None
+            self.goal_pending = False
             self.cmd_pub.publish(Twist())
             self._clear_goal_marker()
 
@@ -85,6 +101,9 @@ class ExplorerNode(Node):
     def _is_blacklisted(self, x, y):
         return any(math.hypot(x - bx, y - by) < self.blacklist_radius for (bx, by) in self.blacklist)
 
+    def _is_visited(self, x, y):
+        return any(math.hypot(x - vx, y - vy) < self.visited_radius for (vx, vy) in self.visited)
+
     def _compute_reachable_mask(self, rx, ry):
         """Return (cm_grid, reachable_bool_mask, res, w, h, ox, oy) from /global_costmap/costmap."""
         cm = self.costmap_msg
@@ -93,7 +112,6 @@ class ExplorerNode(Node):
         ox, oy = cm.info.origin.position.x, cm.info.origin.position.y
         cm_grid = np.asarray(cm.data, dtype=np.int16).reshape((h, w))
 
-        # Cells < 99 (free, inflated, or unknown=-1) are traversable by NavfnPlanner
         traversable = cm_grid < self.traversable_limit
         comp_labels, _ = label(traversable, structure=np.ones((3, 3), dtype=bool))
 
@@ -104,13 +122,12 @@ class ExplorerNode(Node):
 
         robot_comp = int(comp_labels[rgy, rgx])
         if robot_comp == 0:
-            # Robot sits right on an inflated edge; grab nearest traversable cell within 0.35 m
             best_d = float('inf')
-            for dy in range(-7, 8):
+            for dy in range(-9, 10):
                 ny = rgy + dy
                 if not (0 <= ny < h):
                     continue
-                for dx in range(-7, 8):
+                for dx in range(-9, 10):
                     nx = rgx + dx
                     if not (0 <= nx < w):
                         continue
@@ -127,19 +144,22 @@ class ExplorerNode(Node):
         return cm_grid, reachable, res, w, h, ox, oy
 
     def _snap_to_reachable_goal(self, wx, wy, cm_data):
-        """Snap a frontier point to the nearest low-cost, reachable cell on global_costmap."""
+        """Snap a frontier point to the nearest reachable cell, preferring <=75 cost with <=94 fallback."""
         cm_grid, reachable, res, w, h, ox, oy = cm_data
         gx = int((wx - ox) / res)
         gy = int((wy - oy) / res)
         if not (0 <= gx < w and 0 <= gy < h):
             return None
 
-        if reachable[gy, gx] and 0 <= cm_grid[gy, gx] <= self.max_cost_for_goal:
-            return (wx, wy)
+        if reachable[gy, gx] and 0 <= cm_grid[gy, gx] <= self.preferred_goal_cost:
+            return (wx, wy, int(cm_grid[gy, gx]))
 
-        best = None
-        best_score = float('inf')
-        search_r = 12  # Search up to 0.60 m inward for a safe vantage point
+        best_pref = None
+        best_pref_score = float('inf')
+        best_fb = None
+        best_fb_score = float('inf')
+        search_r = 16  # Up to 0.80 m inward
+
         for dy in range(-search_r, search_r + 1):
             ny = gy + dy
             if not (0 <= ny < h):
@@ -151,12 +171,19 @@ class ExplorerNode(Node):
                 if not reachable[ny, nx]:
                     continue
                 c = int(cm_grid[ny, nx])
-                if 0 <= c <= self.max_cost_for_goal:
-                    score = math.hypot(dx, dy) + 0.05 * c
-                    if score < best_score:
-                        best_score = score
-                        best = (ox + (nx + 0.5) * res, oy + (ny + 0.5) * res)
-        return best
+                if c < 0 or c > self.fallback_goal_cost:
+                    continue
+                score = math.hypot(dx, dy) + 0.05 * c
+                if c <= self.preferred_goal_cost:
+                    if score < best_pref_score:
+                        best_pref_score = score
+                        best_pref = (ox + (nx + 0.5) * res, oy + (ny + 0.5) * res, c)
+                else:
+                    if score < best_fb_score:
+                        best_fb_score = score
+                        best_fb = (ox + (nx + 0.5) * res, oy + (ny + 0.5) * res, c)
+
+        return best_pref if best_pref is not None else best_fb
 
     def _goal_still_has_unknown(self, gx_w, gy_w, radius_m=0.55):
         if self.map_msg is None:
@@ -179,7 +206,7 @@ class ExplorerNode(Node):
     def _find_frontiers(self, rx, ry):
         cm_data = self._compute_reachable_mask(rx, ry)
         if cm_data is None:
-            return []
+            return [], {'raw_clusters': 0, 'reason': 'robot_isolated_in_costmap'}
 
         info = self.map_msg.info
         res = info.resolution
@@ -192,40 +219,95 @@ class ExplorerNode(Node):
         occ = grid >= 50
 
         unknown_adj = binary_dilation(unknown, structure=np.ones((3, 3), dtype=bool))
-        occ_pad = binary_dilation(occ, iterations=2)
+        occ_pad = binary_dilation(occ, iterations=1)
         frontier_mask = free & unknown_adj & (~occ_pad)
 
         labeled, num_clusters = label(frontier_mask, structure=np.ones((3, 3), dtype=bool))
         candidates = []
+        stats = {'raw_clusters': 0, 'unreachable': 0, 'blacklisted': 0, 'visited': 0, 'too_close': 0}
 
         for cid in range(1, num_clusters + 1):
             ys, xs = np.where(labeled == cid)
             size = len(xs)
             if size < self.min_frontier_cells:
                 continue
+            stats['raw_clusters'] += 1
 
             mx, my = float(np.mean(xs)), float(np.mean(ys))
-            idx = int(np.argmin((xs - mx) ** 2 + (ys - my) ** 2))
-            fx = ox + (float(xs[idx]) + 0.5) * res
-            fy = oy + (float(ys[idx]) + 0.5) * res
+            sample_indices = list(dict.fromkeys([
+                int(np.argmin((xs - mx) ** 2 + (ys - my) ** 2)),
+                int(np.argmin(xs)),
+                int(np.argmax(xs)),
+                int(np.argmin(ys)),
+                int(np.argmax(ys)),
+            ]))
 
-            snapped = self._snap_to_reachable_goal(fx, fy, cm_data)
-            if snapped is None:
-                continue
-            gx, gy = snapped
+            best_for_cluster = None
+            saw_blacklisted = False
+            saw_visited = False
+            saw_too_close = False
 
-            if self._is_blacklisted(gx, gy):
-                continue
+            for idx in sample_indices:
+                fx = ox + (float(xs[idx]) + 0.5) * res
+                fy = oy + (float(ys[idx]) + 0.5) * res
 
-            dist = math.hypot(gx - rx, gy - ry)
-            if dist < 0.30:
-                continue
+                snapped = self._snap_to_reachable_goal(fx, fy, cm_data)
+                if snapped is None:
+                    continue
+                gx, gy, cost = snapped
 
-            score = dist - 0.025 * min(size, 40)
-            candidates.append((score, gx, gy, size))
+                if self._is_visited(gx, gy):
+                    saw_visited = True
+                    continue
+                if self._is_blacklisted(gx, gy):
+                    saw_blacklisted = True
+                    continue
+
+                dist = math.hypot(gx - rx, gy - ry)
+                if dist < self.min_goal_dist:
+                    saw_too_close = True
+                    continue
+
+                cost_penalty = 0.015 * max(0, cost - self.preferred_goal_cost)
+                score = dist + cost_penalty - 0.025 * min(size, 40)
+                if best_for_cluster is None or score < best_for_cluster[0]:
+                    best_for_cluster = (score, gx, gy, size)
+
+            if best_for_cluster is not None:
+                candidates.append(best_for_cluster)
+            elif saw_visited:
+                stats['visited'] += 1
+            elif saw_blacklisted:
+                stats['blacklisted'] += 1
+            elif saw_too_close:
+                stats['too_close'] += 1
+            else:
+                stats['unreachable'] += 1
 
         candidates.sort(key=lambda item: item[0])
-        return candidates
+        return candidates, stats
+
+    def _trigger_costmap_recovery(self, stats):
+        self.recovery_attempts += 1
+        self.blacklist.clear()  # Retry aborted goals after clearing stale halos, keep visited
+        self.get_logger().info(
+            f'No reachable frontiers ({stats}) — clearing costmaps & blacklist '
+            f'(recovery {self.recovery_attempts}/{self.max_recovery_attempts}).'
+        )
+        if self.clear_global_client.service_is_ready():
+            self.clear_global_client.call_async(ClearEntireCostmap.Request())
+        if self.clear_local_client.service_is_ready():
+            self.clear_local_client.call_async(ClearEntireCostmap.Request())
+
+    def _cancel_active_goal(self):
+        self.goal_seq += 1
+        if self.active_goal_handle is not None:
+            self.active_goal_handle.cancel_goal_async()
+        self.active_goal_handle = None
+        self.active_goal_xy = None
+        self.goal_start_xy = None
+        self.goal_pending = False
+        self._clear_goal_marker()
 
     def _plan_loop(self):
         if self.exploration_done:
@@ -247,16 +329,14 @@ class ExplorerNode(Node):
             if elapsed > self.goal_timeout_sec:
                 self.get_logger().warn(f'Goal timed out after {elapsed:.1f}s — blacklisting and replanning.')
                 self.blacklist.append(self.active_goal_xy)
-                self.active_goal_handle.cancel_goal_async()
-                self.active_goal_handle = None
-                self.active_goal_xy = None
-                self._clear_goal_marker()
+                self._cancel_active_goal()
+                return  # Let Nav2 finish canceling before dispatching next goal
             elif dist_to_goal < 0.45 and not self._goal_still_has_unknown(*self.active_goal_xy):
                 self.get_logger().info('Active frontier already mapped — advancing to next frontier.')
-                self.active_goal_handle.cancel_goal_async()
-                self.active_goal_handle = None
-                self.active_goal_xy = None
+                self.visited.append(self.active_goal_xy)
                 self.goals_completed += 1
+                self._cancel_active_goal()
+                return  # Wait one cycle so Nav2 cancels cleanly without preemption
             else:
                 self._publish_status('EXPLORING', -1)
                 return
@@ -264,19 +344,27 @@ class ExplorerNode(Node):
         if self.goal_pending:
             return
 
-        candidates = self._find_frontiers(rx, ry)
-        if not candidates and self.blacklist and not self.blacklist_cleared_once:
-            self.blacklist_cleared_once = True
-            self.blacklist.clear()
-            candidates = self._find_frontiers(rx, ry)
+        candidates, stats = self._find_frontiers(rx, ry)
 
         if not candidates:
             self.no_frontier_streak += 1
+            if (
+                self.no_frontier_streak == 2
+                and self.recovery_attempts < self.max_recovery_attempts
+                and (stats.get('unreachable', 0) > 0 or stats.get('blacklisted', 0) > 0)
+            ):
+                self._trigger_costmap_recovery(stats)
+                self.no_frontier_streak = 0
+                self._publish_status('CHECKING', 0)
+                return
+
             state = (
                 'NO_FRONTIERS'
                 if self.no_frontier_streak >= self.no_frontier_cycles_for_idle
                 else 'CHECKING'
             )
+            if self.no_frontier_streak == self.no_frontier_cycles_for_idle:
+                self.get_logger().info(f'Entering NO_FRONTIERS state (diagnostics: {stats}).')
             self._publish_status(state, 0)
             self._clear_goal_marker()
             return
@@ -296,8 +384,11 @@ class ExplorerNode(Node):
         goal_msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
         goal_msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
 
+        self.goal_seq += 1
+        seq = self.goal_seq
         self.goal_pending = True
         self.active_goal_xy = (gx, gy)
+        self.goal_start_xy = (rx, ry)
         self.goal_sent_time = self.get_clock().now()
         self._publish_goal_marker(gx, gy)
         self._publish_status('EXPLORING', num_candidates)
@@ -306,31 +397,44 @@ class ExplorerNode(Node):
             f'Dispatching reachable frontier ({gx:.2f}, {gy:.2f}) | size={cluster_size} | candidates={num_candidates}'
         )
         future = self.nav_client.send_goal_async(goal_msg)
-        future.add_done_callback(self._goal_response_cb)
+        future.add_done_callback(lambda f, s=seq, xy=(gx, gy): self._goal_response_cb(f, s, xy))
 
-    def _goal_response_cb(self, future):
-        self.goal_pending = False
+    def _goal_response_cb(self, future, seq: int, goal_xy):
         handle = future.result()
+        if seq != self.goal_seq:
+            if handle and handle.accepted:
+                handle.cancel_goal_async()
+            return
+
+        self.goal_pending = False
         if not handle or not handle.accepted:
             self.get_logger().warn('Nav2 rejected goal — blacklisting.')
-            if self.active_goal_xy is not None:
-                self.blacklist.append(self.active_goal_xy)
+            self.blacklist.append(goal_xy)
             self.active_goal_xy = None
             return
 
         self.active_goal_handle = handle
         result_future = handle.get_result_async()
-        result_future.add_done_callback(self._goal_result_cb)
+        result_future.add_done_callback(lambda f, s=seq, xy=goal_xy: self._goal_result_cb(f, s, xy))
 
-    def _goal_result_cb(self, future):
+    def _goal_result_cb(self, future, seq: int, goal_xy):
+        if seq != self.goal_seq:
+            return
+
         status = future.result().status
-        goal_xy = self.active_goal_xy
+        start_xy = self.goal_start_xy
         self.active_goal_handle = None
         self.active_goal_xy = None
+        self.goal_start_xy = None
 
         if status == GoalStatus.STATUS_SUCCEEDED:
             self.goals_completed += 1
-        elif status == GoalStatus.STATUS_ABORTED and goal_xy is not None:
+            self.visited.append(goal_xy)
+            pose = self._get_robot_pose()
+            if pose is not None and start_xy is not None:
+                if math.hypot(pose[0] - start_xy[0], pose[1] - start_xy[1]) > 0.30:
+                    self.recovery_attempts = 0
+        elif status == GoalStatus.STATUS_ABORTED:
             self.get_logger().warn(f'Goal {goal_xy} aborted by Nav2 — blacklisting.')
             self.blacklist.append(goal_xy)
 
@@ -382,4 +486,4 @@ def main(args=None):
         if rclpy.ok():
             node.cmd_pub.publish(Twist())
             node.destroy_node()
-            rclpy.shutdown()
+        rclpy.try_shutdown()

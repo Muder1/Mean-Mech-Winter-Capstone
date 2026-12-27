@@ -227,4 +227,4 @@ def main(args=None):
         if rclpy.ok():
             node.cmd_pub.publish(Twist())  # omit this line in clearance_logger.py
             node.destroy_node()
-            rclpy.shutdown()
+        rclpy.try_shutdown()

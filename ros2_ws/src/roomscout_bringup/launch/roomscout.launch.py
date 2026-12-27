@@ -6,8 +6,11 @@ from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
     OpaqueFunction,
+    RegisterEventHandler,
+    Shutdown,
     TimerAction,
 )
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, LaunchConfiguration
 from launch_ros.actions import Node
@@ -18,6 +21,7 @@ from roomscout_nodes.world_generator import generate_world
 def _launch_setup(context):
     world_name = LaunchConfiguration('world').perform(context)
     seed = int(LaunchConfiguration('seed').perform(context))
+    auto_exit = LaunchConfiguration('auto_exit').perform(context).lower() == 'true'
 
     desc_pkg = get_package_share_directory('roomscout_description')
     nav_pkg = get_package_share_directory('roomscout_nav')
@@ -84,6 +88,20 @@ def _launch_setup(context):
         ),
     ]
 
+    mission_node = Node(
+        package='roomscout_nodes',
+        executable='mission_node',
+        name='mission_node',
+        parameters=[{
+            'use_sim_time': True,
+            'world_name': world_name,
+            'seed': seed,
+            'map_output_dir': '/ros2_ws/maps',
+            'auto_exit': auto_exit,
+        }],
+        output='screen',
+    )
+
     autonomy_nodes = [
         Node(
             package='roomscout_nodes',
@@ -92,18 +110,7 @@ def _launch_setup(context):
             parameters=[{'use_sim_time': True}],
             output='screen',
         ),
-        Node(
-            package='roomscout_nodes',
-            executable='mission_node',
-            name='mission_node',
-            parameters=[{
-                'use_sim_time': True,
-                'world_name': world_name,
-                'seed': seed,
-                'map_output_dir': '/ros2_ws/maps',
-            }],
-            output='screen',
-        ),
+        mission_node,
     ]
 
     return [
@@ -172,6 +179,12 @@ def _launch_setup(context):
         ),
         TimerAction(period=4.0, actions=nav2_nodes),
         TimerAction(period=8.0, actions=autonomy_nodes),
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=mission_node,
+                on_exit=[Shutdown(reason='Mission complete and map saved')],
+            )
+        ),
         Node(
             package='rviz2',
             executable='rviz2',
@@ -186,5 +199,6 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('world', default_value='living_room'),
         DeclareLaunchArgument('seed', default_value='42'),
+        DeclareLaunchArgument('auto_exit', default_value='true'),
         OpaqueFunction(function=_launch_setup),
     ])

@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import numpy as np
 from scipy.ndimage import binary_propagation
 
@@ -18,15 +19,20 @@ class MissionNode(Node):
     def __init__(self):
         super().__init__('mission_node')
 
+        self.last_map_msg = None
         self.declare_parameter('world_name', 'room')
         self.declare_parameter('seed', 42)
         self.declare_parameter('map_output_dir', '/ros2_ws/maps')
-        self.declare_parameter('max_sim_time_sec', 555.0)  # Save & stop before 600 s limit
+        self.declare_parameter('max_sim_time_sec', 555.0)
+        self.declare_parameter('auto_exit', True)
+        self.declare_parameter('shutdown_delay_sec', 3.0)
 
         self.world_name = self.get_parameter('world_name').get_parameter_value().string_value
         self.seed = self.get_parameter('seed').get_parameter_value().integer_value
         self.map_dir = self.get_parameter('map_output_dir').get_parameter_value().string_value
         self.max_sim_time = self.get_parameter('max_sim_time_sec').get_parameter_value().double_value
+        self.auto_exit = self.get_parameter('auto_exit').get_parameter_value().bool_value
+        self.shutdown_delay_sec = self.get_parameter('shutdown_delay_sec').get_parameter_value().double_value
         os.makedirs(self.map_dir, exist_ok=True)
 
         self.start_sim_sec = None
@@ -39,6 +45,7 @@ class MissionNode(Node):
         self.no_frontier_since = None
         self.done = False
         self.map_saved = False
+        self.exit_at = None
 
         self.create_subscription(OccupancyGrid, '/map', self._map_cb, 5)
         self.create_subscription(String, '/explorer_status', self._status_cb, 10)
@@ -63,6 +70,9 @@ class MissionNode(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def _map_cb(self, msg: OccupancyGrid):
+        
+        self.last_map_msg = msg
+
         w, h = msg.info.width, msg.info.height
         if w == 0 or h == 0:
             return
@@ -72,7 +82,6 @@ class MissionNode(Node):
         known = grid >= 0
         unknown = grid == -1
 
-        # Flood-fill unknown cells from the grid boundary to separate exterior from interior pockets
         border_seed = np.zeros_like(unknown, dtype=bool)
         border_seed[0, :] = unknown[0, :]
         border_seed[-1, :] = unknown[-1, :]
@@ -118,7 +127,6 @@ class MissionNode(Node):
             return
 
         if self.done:
-            # Keep rover halted and republish completion state
             self.cmd_pub.publish(Twist())
             return
 
@@ -128,9 +136,9 @@ class MissionNode(Node):
         finish_reason = None
         if elapsed >= self.max_sim_time:
             finish_reason = f'sim time limit ({elapsed:.1f}s)'
-        elif elapsed >= 20.0 and self.no_frontier_since is not None and (now - self.no_frontier_since) >= 4.0:
+        elif elapsed >= 35.0 and self.no_frontier_since is not None and (now - self.no_frontier_since) >= 6.0:
             finish_reason = 'no reachable frontiers remaining'
-        elif elapsed >= 45.0 and stagnant_for >= 60.0 and self.explorer_state in ('NO_FRONTIERS', 'CHECKING'):
+        elif elapsed >= 45.0 and stagnant_for >= 45.0:
             finish_reason = f'explored area plateaued for {stagnant_for:.0f}s'
 
         if finish_reason is not None:
@@ -150,20 +158,74 @@ class MissionNode(Node):
             req.name = String(data=map_prefix)
             future = self.save_map_client.call_async(req)
             future.add_done_callback(lambda f: self._on_map_saved(f, map_prefix))
+            if self.auto_exit:
+                self.exit_at = time.monotonic() + 15.0  # fallback if save_map stalls
         else:
             self.get_logger().error('/slam_toolbox/save_map service unavailable!')
+            if self.auto_exit:
+                self.exit_at = time.monotonic() + self.shutdown_delay_sec
 
         self.done_pub.publish(Bool(data=True))
+
+    def _write_map_fallback(self, map_prefix: str) -> bool:
+        if self.last_map_msg is None:
+            return False
+        msg = self.last_map_msg
+        w, h = msg.info.width, msg.info.height
+        res = msg.info.resolution
+        ox = msg.info.origin.position.x
+        oy = msg.info.origin.position.y
+
+        grid = np.asarray(msg.data, dtype=np.int16).reshape((h, w))
+        img = np.full((h, w), 205, dtype=np.uint8)
+        img[(grid >= 0) & (grid <= 25)] = 254
+        img[grid >= 65] = 0
+        img = np.flipud(img)
+
+        pgm_path = map_prefix + '.pgm'
+        yaml_path = map_prefix + '.yaml'
+        with open(pgm_path, 'wb') as f:
+            f.write(f'P5\n{w} {h}\n255\n'.encode('ascii'))
+            f.write(img.tobytes())
+
+        with open(yaml_path, 'w', encoding='utf-8') as f:
+            f.write(
+                f'image: {os.path.basename(pgm_path)}\n'
+                f'mode: trinary\n'
+                f'resolution: {res:.6f}\n'
+                f'origin: [{ox:.6f}, {oy:.6f}, 0]\n'
+                f'negate: 0\n'
+                f'occupied_thresh: 0.65\n'
+                f'free_thresh: 0.25\n'
+            )
+        return True
 
     def _on_map_saved(self, future, map_prefix: str):
         try:
             res = future.result()
-            self.map_saved = True
-            self.get_logger().info(
-                f'Map saved successfully to {map_prefix}.pgm & .yaml (result={res.result}).'
-            )
+            if res.result == 0:
+                self.map_saved = True
+                self.get_logger().info(
+                    f'Map saved successfully via slam_toolbox to {map_prefix}.pgm & .yaml.'
+                )
+            else:
+                self.get_logger().warn(
+                    f'/slam_toolbox/save_map returned result={res.result}; writing map from cached /map.'
+                )
+                if self._write_map_fallback(map_prefix):
+                    self.map_saved = True
+                    self.get_logger().info(
+                        f'Fallback map written successfully to {map_prefix}.pgm & .yaml.'
+                    )
         except Exception as exc:
-            self.get_logger().error(f'Failed to save map: {exc}')
+            self.get_logger().error(f'save_map call failed ({exc}); writing fallback map.')
+            self._write_map_fallback(map_prefix)
+        finally:
+            if self.auto_exit:
+                self.get_logger().info(
+                    f'Auto-shutting down launch in {self.shutdown_delay_sec:.1f}s...'
+                )
+                self.exit_at = time.monotonic() + self.shutdown_delay_sec
 
     def _log_progress(self):
         if self.start_sim_sec is None or self.done:
@@ -179,11 +241,15 @@ def main(args=None):
     rclpy.init(args=args)
     node = MissionNode()
     try:
-        rclpy.spin(node)
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.2)
+            if node.exit_at is not None and time.monotonic() >= node.exit_at:
+                node.get_logger().info('MissionNode exiting cleanly.')
+                break
     except KeyboardInterrupt:
         pass
     finally:
         if rclpy.ok():
             node.cmd_pub.publish(Twist())
             node.destroy_node()
-            rclpy.shutdown()
+        rclpy.try_shutdown()
